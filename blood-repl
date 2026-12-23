@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""blood-repl — interactive REPL for the Blood language (unofficial).
+
+Runs each line through the `blood` compiler: top-level items (fn, struct,
+enum, ...) go above `main`, `let` lines and expressions go inside `main`.
+The session file is regenerated and `blood run` is called on every input,
+so the warm compiler store keeps each step under a second.
+
+Commands:
+  :help          show help
+  :show          print the current session as Blood code
+  :reset         forget everything defined so far
+  :quit          exit (also :q, :exit, Ctrl-D)
+"""
+
+import argparse
+import atexit
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+VERSION = "0.1.0"
+
+PROMPT = "blood> "
+CONTINUATION = "  ...> "
+HISTORY_FILE = "~/.blood-repl-history"
+
+ITEM_PREFIXES = (
+    "fn ",
+    "pub fn ",
+    "priv fn ",
+    "struct ",
+    "pub struct ",
+    "priv struct ",
+    "enum ",
+    "pub enum ",
+    "priv enum ",
+    "trait ",
+    "pub trait ",
+    "impl ",
+    "type ",
+    "const ",
+    "pub const ",
+    "layer ",
+    "pub layer ",
+    "service ",
+    "pub service ",
+    "test ",
+    "@",
+)
+
+HELP = """\
+Commands:
+  :help     show this help
+  :show     print the current session as Blood code
+  :reset    forget everything defined so far
+  :quit     exit (also :q, :exit, Ctrl-D)
+
+Input:
+  <expression>                 evaluate and print the value:  2u64 + 2u64
+  let name: Type = <expr>      define a local value:           let x: u64 = 7
+  fn / struct / enum / ...     define a top-level item:        fn sq(n: u64) -> u64 { n * n }
+  <line ending with an open {  continue on the next line until braces balance
+
+Notes:
+  Blood literals often need a type: write `2u64 + 2u64`, not `2 + 2`.
+  Expressions print through dbg(), so their type needs Show (numbers, str,
+  bool, Vec, Option and @derive(Show) structs all work).\
+"""
+
+
+def _unbalanced(src):
+    """Count open brackets outside strings, char literals and comments."""
+    depth = 0
+    i = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c == '"':
+            if src.startswith('"""', i):
+                end = src.find('"""', i + 3)
+                if end == -1:
+                    return depth
+                i = end + 3
+                continue
+            i += 1
+            while i < n and src[i] != '"':
+                if src[i] == "\\":
+                    i += 1
+                i += 1
+            i += 1
+            continue
+        if c == "'":
+            if src.startswith("'\\", i):
+                j = src.find("'", i + 2)
+                i = n if j == -1 else j + 1
+                continue
+            if i + 2 < n and src[i + 2] == "'":
+                i += 3
+                continue
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            i = n if j == -1 else j
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        i += 1
+    return depth
+
+
+def _is_item(text):
+    return text.startswith(ITEM_PREFIXES)
+
+
+BARE_ATTRIBUTE = re.compile(r"^@[A-Za-z_][A-Za-z0-9_]*(\(.*\))?$", re.S)
+
+
+def _is_bare_attribute(text):
+    """A lone `@derive(...)` line needs the item that follows it."""
+    return BARE_ATTRIBUTE.match(text.strip()) is not None
+
+
+def _is_let(text):
+    return re.match(r"let\s", text) is not None
+
+
+DBG_LINE = re.compile(r"^.*main\.blood:(\d+): (.*)$")
+
+
+class Session:
+    """State of one REPL session: top-level items, lets, and the compiler call."""
+
+    def __init__(self, blood="blood", timeout=60.0, workdir=None):
+        self.blood = blood
+        self.timeout = timeout
+        self._tmp = None
+        if workdir is None:
+            self._tmp = tempfile.mkdtemp(prefix="blood-repl-")
+            self.workdir = self._tmp
+        else:
+            self.workdir = workdir
+        self.path = os.path.join(self.workdir, "main.blood")
+        self.items = []
+        self.lets = []
+
+    def close(self):
+        if self._tmp and os.path.isdir(self._tmp):
+            shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def render(self, probe=None):
+        parts = list(self.items)
+        body = ["    " + stmt for stmt in self.lets]
+        if probe is not None:
+            body.append("    dbg(" + probe + ")")
+        body.append("    let _repl_end: u64 = 0")
+        parts.append("pub fn main() {\n" + "\n".join(body) + "\n}")
+        return "\n\n".join(parts) + "\n"
+
+    def run(self, probe=None):
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(self.render(probe))
+        try:
+            proc = subprocess.run(
+                [self.blood, "run", self.path],
+                cwd=self.workdir,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return False, "", "blood-repl: timed out after %g s" % self.timeout
+        return proc.returncode == 0, proc.stdout, proc.stderr
+
+    def submit(self, text):
+        """Run one complete input; return the text to print (may be empty)."""
+        text = text.strip()
+        if not text:
+            return ""
+        if text.startswith(":"):
+            return self.command(text)
+
+        if _is_item(text):
+            self.items.append(text)
+            ok, out, err = self.run()
+            if ok:
+                return ""
+            self.items.pop()
+            return self._diag(out, err)
+
+        if _is_let(text):
+            self.lets.append(text)
+            ok, out, err = self.run()
+            if ok:
+                return self._passthrough(out, err)
+            self.lets.pop()
+            return self._diag(out, err)
+
+        ok, out, err = self.run(probe=text)
+        if not ok:
+            return self._diag(out, err)
+        return self._format_result(out, err)
+
+    def command(self, text):
+        cmd = text.split()[0].lower()
+        if cmd in (":quit", ":q", ":exit"):
+            raise EOFError
+        if cmd in (":help", ":h", ":?"):
+            return HELP
+        if cmd == ":reset":
+            self.items = []
+            self.lets = []
+            return "(session cleared)"
+        if cmd == ":show":
+            return self.render().rstrip()
+        return "unknown command %s (try :help)" % cmd
+
+    @staticmethod
+    def _diag(out, err):
+        return (err.strip() or out.strip() or "(no output)")
+
+    @staticmethod
+    def _dbg_lines(stream):
+        lines = []
+        for raw in stream.splitlines():
+            m = DBG_LINE.match(raw)
+            if m:
+                lines.append(m.group(2))
+            elif raw.strip():
+                lines.append(raw)
+        return lines
+
+    def _format_result(self, out, err):
+        lines = []
+        if out.strip():
+            lines.append(out.rstrip())
+        dbg = self._dbg_lines(err)
+        if dbg:
+            lines.extend(dbg[:-1])
+            lines.append("==> " + dbg[-1])
+        return "\n".join(lines)
+
+    def _passthrough(self, out, err):
+        lines = []
+        if out.strip():
+            lines.append(out.rstrip())
+        dbg = self._dbg_lines(err)
+        if dbg:
+            lines.extend(dbg)
+        return "\n".join(lines)
+
+
+def _setup_history(enabled):
+    if not enabled:
+        return
+    try:
+        import readline
+    except ImportError:
+        return
+    path = os.path.expanduser(HISTORY_FILE)
+    try:
+        if os.path.exists(path):
+            readline.read_history_file(path)
+    except OSError:
+        pass
+
+    def save():
+        try:
+            readline.write_history_file(path)
+        except OSError:
+            pass
+
+    atexit.register(save)
+
+
+def _compiler_version(blood):
+    try:
+        proc = subprocess.run([blood, "--version"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return proc.stdout.strip().splitlines()[0] if proc.stdout.strip() else ""
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="blood-repl",
+        description="Interactive REPL for the Blood language (unofficial).",
+    )
+    parser.add_argument(
+        "--blood",
+        default=os.environ.get("BLOOD_BIN", "blood"),
+        help="path to the blood compiler (default: blood on PATH, or $BLOOD_BIN)",
+    )
+    parser.add_argument("--timeout", type=float, default=60.0, help="seconds per evaluation (default: 60)")
+    parser.add_argument("--no-history", action="store_true", help="do not read or write the history file")
+    args = parser.parse_args(argv)
+
+    blood = os.path.expanduser(args.blood)
+    if shutil.which(blood) is None and not os.path.exists(blood):
+        print("blood-repl: cannot find the %r compiler; install Blood or pass --blood PATH" % blood, file=sys.stderr)
+        return 1
+
+    _setup_history(not args.no_history)
+    session = Session(blood, args.timeout)
+    version = _compiler_version(blood)
+    suffix = " (%s)" % version if version else ""
+    print("blood-repl %s%s — :help for commands, :quit to exit" % (VERSION, suffix))
+
+    buf = ""
+    prompt = PROMPT
+    try:
+        while True:
+            try:
+                line = input(prompt)
+            except EOFError:
+                print()
+                break
+            except KeyboardInterrupt:
+                print()
+                buf = ""
+                prompt = PROMPT
+                continue
+
+            buf = buf + "\n" + line if buf else line
+            if _unbalanced(buf) > 0 or _is_bare_attribute(buf):
+                prompt = CONTINUATION
+                continue
+            prompt = PROMPT
+            text = buf
+            buf = ""
+
+            try:
+                output = session.submit(text)
+            except EOFError:
+                break
+            except KeyboardInterrupt:
+                print()
+                continue
+            if output:
+                print(output)
+    finally:
+        session.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
