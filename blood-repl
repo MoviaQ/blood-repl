@@ -28,28 +28,21 @@ PROMPT = "blood> "
 CONTINUATION = "  ...> "
 HISTORY_FILE = "~/.blood-repl-history"
 
-ITEM_PREFIXES = (
-    "fn ",
-    "pub fn ",
-    "priv fn ",
-    "struct ",
-    "pub struct ",
-    "priv struct ",
-    "enum ",
-    "pub enum ",
-    "priv enum ",
-    "trait ",
-    "pub trait ",
-    "impl ",
-    "type ",
-    "const ",
-    "pub const ",
-    "layer ",
-    "pub layer ",
-    "service ",
-    "pub service ",
-    "test ",
-    "@",
+ITEM_KEYWORDS = frozenset(
+    (
+        "fn",
+        "struct",
+        "enum",
+        "trait",
+        "impl",
+        "type",
+        "const",
+        "layer",
+        "service",
+        "test",
+        "namespace",
+        "extern",
+    )
 )
 
 HELP = """\
@@ -72,34 +65,101 @@ Notes:
 """
 
 
+def _raw_prefix_len(src, i):
+    """Length of an r"..." / r#"..."# prefix at src[i], or None."""
+    if i > 0 and (src[i - 1].isalnum() or src[i - 1] == "_"):
+        return None
+    j = i + 1
+    while j < len(src) and src[j] == "#":
+        j += 1
+    if j < len(src) and src[j] == '"':
+        return j - i + 1
+    return None
+
+
+def _string_end(src, i):
+    """Index just past the string literal starting at src[i], or None."""
+    n = len(src)
+    if src.startswith('"""', i):
+        end = src.find('"""', i + 3)
+        return None if end == -1 else end + 3
+    prefix = _raw_prefix_len(src, i) if src[i] == "r" else None
+    if prefix is not None:
+        hashes = prefix - 2
+        closing = '"' + "#" * hashes
+        end = src.find(closing, i + prefix)
+        return None if end == -1 else end + len(closing)
+    i += 1
+    while i < n:
+        if src[i] == "\\":
+            i += 2
+            continue
+        if src[i] == '"':
+            return i + 1
+        i += 1
+    return None
+
+
+def _char_end(src, i):
+    """Index just past a char literal ('x', '\\n') at src[i], or None."""
+    if src.startswith("'\\", i):
+        j = src.find("'", i + 2)
+        return None if j == -1 else j + 1
+    if i + 2 < len(src) and src[i + 2] == "'":
+        return i + 3
+    return None
+
+
+def _strip_comments(src):
+    """Remove // comments outside string and char literals, keeping newlines."""
+    out = []
+    i = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c == '"' or (c == "r" and _raw_prefix_len(src, i) is not None):
+            end = _string_end(src, i)
+            if end is None:
+                out.append(src[i:])
+                break
+            out.append(src[i:end])
+            i = end
+            continue
+        if c == "'":
+            end = _char_end(src, i)
+            if end is not None:
+                out.append(src[i:end])
+                i = end
+                continue
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            if j == -1:
+                break
+            out.append("\n")
+            i = j + 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def _unbalanced(src):
-    """Count open brackets outside strings, char literals and comments."""
+    """Count open brackets outside literals and comments; >0 means continue."""
     depth = 0
     i = 0
     n = len(src)
     while i < n:
         c = src[i]
-        if c == '"':
-            if src.startswith('"""', i):
-                end = src.find('"""', i + 3)
-                if end == -1:
-                    return depth
-                i = end + 3
-                continue
-            i += 1
-            while i < n and src[i] != '"':
-                if src[i] == "\\":
-                    i += 1
-                i += 1
-            i += 1
+        if c == '"' or (c == "r" and _raw_prefix_len(src, i) is not None):
+            end = _string_end(src, i)
+            if end is None:
+                return max(depth, 0) + 1
+            i = end
             continue
         if c == "'":
-            if src.startswith("'\\", i):
-                j = src.find("'", i + 2)
-                i = n if j == -1 else j + 1
-                continue
-            if i + 2 < n and src[i + 2] == "'":
-                i += 3
+            end = _char_end(src, i)
+            if end is not None:
+                i = end
                 continue
         if src.startswith("//", i):
             j = src.find("\n", i)
@@ -113,23 +173,52 @@ def _unbalanced(src):
     return depth
 
 
+def _is_blank(text):
+    """True for empty input or only comments."""
+    return _strip_comments(text).strip() == ""
+
+
+def _is_doc_only(text):
+    """A lone /// line needs the item that follows it."""
+    return _is_blank(text) and any(line.strip().startswith("///") for line in text.splitlines())
+
+
 def _is_item(text):
-    return text.startswith(ITEM_PREFIXES)
+    """True when the first code token starts a top-level declaration."""
+    code = _strip_comments(text).lstrip()
+    if not code:
+        return False
+    if code.startswith("@"):
+        return True
+    m = re.match(r"(?:(?:pub|priv)\s+)?([A-Za-z_][A-Za-z0-9_]*)", code)
+    return m is not None and m.group(1) in ITEM_KEYWORDS
 
 
-BARE_ATTRIBUTE = re.compile(r"^@[A-Za-z_][A-Za-z0-9_]*(\(.*\))?$", re.S)
+BARE_ATTRIBUTE = re.compile(r"^@[A-Za-z_][A-Za-z0-9_]*(\([^\n]*\))?$")
 
 
 def _is_bare_attribute(text):
     """A lone `@derive(...)` line needs the item that follows it."""
-    return BARE_ATTRIBUTE.match(text.strip()) is not None
+    return BARE_ATTRIBUTE.match(_strip_comments(text).strip()) is not None
 
 
 def _is_let(text):
-    return re.match(r"let\s", text) is not None
+    return re.match(r"let\s", _strip_comments(text).lstrip()) is not None
 
 
-DBG_LINE = re.compile(r"^.*main\.blood:(\d+): (.*)$")
+def resolve_blood(value):
+    """Absolute path to an executable blood compiler, or None."""
+    value = os.path.expanduser(value)
+    if os.sep in value or (os.altsep and os.altsep in value):
+        path = os.path.abspath(value)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+        return None
+    found = shutil.which(value)
+    return os.path.abspath(found) if found else None
+
+
+DBG_LINE = re.compile(r"^.*main\.blood:\d+: (.*)$")
 
 
 class Session:
@@ -156,7 +245,8 @@ class Session:
         parts = list(self.items)
         body = ["    " + stmt for stmt in self.lets]
         if probe is not None:
-            body.append("    dbg(" + probe + ")")
+            body.append("    dbg(" + probe)
+            body.append("    )")
         body.append("    let _repl_end: u64 = 0")
         parts.append("pub fn main() {\n" + "\n".join(body) + "\n}")
         return "\n\n".join(parts) + "\n"
@@ -165,16 +255,26 @@ class Session:
         with open(self.path, "w", encoding="utf-8") as f:
             f.write(self.render(probe))
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 [self.blood, "run", self.path],
                 cwd=self.workdir,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=self.timeout,
             )
+        except OSError as exc:
+            return False, "", "blood-repl: cannot run %s: %s" % (self.blood, exc)
+        try:
+            out, err = proc.communicate(timeout=self.timeout)
         except subprocess.TimeoutExpired:
-            return False, "", "blood-repl: timed out after %g s" % self.timeout
-        return proc.returncode == 0, proc.stdout, proc.stderr
+            proc.kill()
+            out, err = proc.communicate()
+            return False, out, "blood-repl: timed out after %g s" % self.timeout
+        except BaseException:
+            proc.kill()
+            proc.communicate()
+            raise
+        return proc.returncode == 0, out, err
 
     def submit(self, text):
         """Run one complete input; return the text to print (may be empty)."""
@@ -183,10 +283,16 @@ class Session:
             return ""
         if text.startswith(":"):
             return self.command(text)
+        if _is_blank(text):
+            return ""
 
         if _is_item(text):
             self.items.append(text)
-            ok, out, err = self.run()
+            try:
+                ok, out, err = self.run()
+            except BaseException:
+                self.items.pop()
+                raise
             if ok:
                 return ""
             self.items.pop()
@@ -194,7 +300,11 @@ class Session:
 
         if _is_let(text):
             self.lets.append(text)
-            ok, out, err = self.run()
+            try:
+                ok, out, err = self.run()
+            except BaseException:
+                self.lets.pop()
+                raise
             if ok:
                 return self._passthrough(out, err)
             self.lets.pop()
@@ -224,33 +334,43 @@ class Session:
         return (err.strip() or out.strip() or "(no output)")
 
     @staticmethod
-    def _dbg_lines(stream):
-        lines = []
-        for raw in stream.splitlines():
+    def _split_stderr(err):
+        """Split stderr into non-dbg lines and dbg records (with continuations)."""
+        noise = []
+        records = []
+        for raw in err.splitlines():
             m = DBG_LINE.match(raw)
             if m:
-                lines.append(m.group(2))
+                records.append([m.group(1)])
+            elif records:
+                records[-1].append(raw)
             elif raw.strip():
-                lines.append(raw)
-        return lines
+                noise.append(raw)
+        return noise, records
 
     def _format_result(self, out, err):
+        noise, records = self._split_stderr(err)
         lines = []
         if out.strip():
             lines.append(out.rstrip())
-        dbg = self._dbg_lines(err)
-        if dbg:
-            lines.extend(dbg[:-1])
-            lines.append("==> " + dbg[-1])
+        lines.extend(noise)
+        for rec in records[:-1]:
+            lines.extend(rec)
+        if records:
+            last = records[-1]
+            lines.append("==> " + last[0])
+            for cont in last[1:]:
+                lines.append("    " + cont)
         return "\n".join(lines)
 
     def _passthrough(self, out, err):
+        noise, records = self._split_stderr(err)
         lines = []
         if out.strip():
             lines.append(out.rstrip())
-        dbg = self._dbg_lines(err)
-        if dbg:
-            lines.extend(dbg)
+        lines.extend(noise)
+        for rec in records:
+            lines.extend(rec)
         return "\n".join(lines)
 
 
@@ -299,9 +419,9 @@ def main(argv=None):
     parser.add_argument("--no-history", action="store_true", help="do not read or write the history file")
     args = parser.parse_args(argv)
 
-    blood = os.path.expanduser(args.blood)
-    if shutil.which(blood) is None and not os.path.exists(blood):
-        print("blood-repl: cannot find the %r compiler; install Blood or pass --blood PATH" % blood, file=sys.stderr)
+    blood = resolve_blood(args.blood)
+    if blood is None:
+        print("blood-repl: cannot find an executable %r compiler; install Blood or pass --blood PATH" % args.blood, file=sys.stderr)
         return 1
 
     _setup_history(not args.no_history)
@@ -326,7 +446,7 @@ def main(argv=None):
                 continue
 
             buf = buf + "\n" + line if buf else line
-            if _unbalanced(buf) > 0 or _is_bare_attribute(buf):
+            if _unbalanced(buf) > 0 or _is_bare_attribute(buf) or _is_doc_only(buf):
                 prompt = CONTINUATION
                 continue
             prompt = PROMPT

@@ -4,6 +4,8 @@ import importlib.machinery
 import importlib.util
 import os
 import shutil
+import subprocess
+import sys
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -27,7 +29,7 @@ class BalanceTests(unittest.TestCase):
         self.assertEqual(blood_repl._unbalanced("2u64 + 2u64"), 0)
 
     def test_open_brace_continues(self):
-        self.assertEqual(blood_repl._unbalanced("fn f() -> u64 {") , 1)
+        self.assertEqual(blood_repl._unbalanced("fn f() -> u64 {"), 1)
 
     def test_braces_in_string_ignored(self):
         self.assertEqual(blood_repl._unbalanced('let s = "{"'), 0)
@@ -38,10 +40,29 @@ class BalanceTests(unittest.TestCase):
     def test_char_literal_brace_ignored(self):
         self.assertEqual(blood_repl._unbalanced("let c = '{'"), 0)
 
+    def test_unterminated_triple_string_continues(self):
+        self.assertGreater(blood_repl._unbalanced('let s: str = """'), 0)
+
+    def test_closed_triple_string_is_balanced(self):
+        self.assertEqual(blood_repl._unbalanced('let s: str = """\nabc\n"""'), 0)
+
+    def test_raw_string_with_brace_is_balanced(self):
+        self.assertEqual(blood_repl._unbalanced('let s: str = r#"a " b {"#'), 0)
+
+    def test_unterminated_raw_string_continues(self):
+        self.assertGreater(blood_repl._unbalanced('let s: str = r#"abc'), 0)
+
     def test_bare_attribute_detected(self):
         self.assertTrue(blood_repl._is_bare_attribute("@derive(Show)"))
+        self.assertTrue(blood_repl._is_bare_attribute("@derive(Show) // note"))
         self.assertFalse(blood_repl._is_bare_attribute("@derive(Show) struct P { x: u64 }"))
+        self.assertFalse(blood_repl._is_bare_attribute("@derive(Show)\nconst X: u64 = 1u64"))
         self.assertFalse(blood_repl._is_bare_attribute("let x: u64 = 1"))
+
+    def test_doc_only_line_detected(self):
+        self.assertTrue(blood_repl._is_doc_only("/// docs"))
+        self.assertFalse(blood_repl._is_doc_only("// note"))
+        self.assertFalse(blood_repl._is_doc_only("/// docs\nfn f() {}"))
 
 
 class ClassifyTests(unittest.TestCase):
@@ -49,12 +70,34 @@ class ClassifyTests(unittest.TestCase):
         self.assertTrue(blood_repl._is_item("fn sq(n: u64) -> u64 { n * n }"))
         self.assertTrue(blood_repl._is_item("pub fn main() {}"))
         self.assertTrue(blood_repl._is_item("struct Point { x: u64 }"))
+        self.assertTrue(blood_repl._is_item("namespace demo"))
+        self.assertTrue(blood_repl._is_item("pub type Percent = u64 where self <= 100"))
+        self.assertTrue(blood_repl._is_item("priv const LIMIT: u64 = 10u64"))
+        self.assertTrue(blood_repl._is_item("/// docs\nfn d(n: u64) -> u64 { n }"))
+        self.assertTrue(blood_repl._is_item("pub impl Foo"))
+        self.assertTrue(blood_repl._is_item("priv service S"))
+        self.assertTrue(blood_repl._is_item("priv layer L: S {}"))
         self.assertFalse(blood_repl._is_item("sq(2u64)"))
+        self.assertFalse(blood_repl._is_item("// just a comment"))
 
     def test_lets(self):
         self.assertTrue(blood_repl._is_let("let x: u64 = 1"))
         self.assertTrue(blood_repl._is_let("let\tx: u64 = 1"))
         self.assertFalse(blood_repl._is_let("letter"))
+
+
+class ResolveTests(unittest.TestCase):
+    def test_directory_is_not_a_compiler(self):
+        self.assertIsNone(blood_repl.resolve_blood("/tmp"))
+
+    def test_non_executable_file_is_not_a_compiler(self):
+        self.assertIsNone(blood_repl.resolve_blood(os.path.join(ROOT, "README.md")))
+
+    @unittest.skipUnless(HAVE_BLOOD, "blood compiler is not on PATH")
+    def test_blood_on_path_resolves_absolute(self):
+        path = blood_repl.resolve_blood("blood")
+        self.assertTrue(os.path.isabs(path))
+        self.assertTrue(os.access(path, os.X_OK))
 
 
 @unittest.skipUnless(HAVE_BLOOD, "blood compiler is not on PATH")
@@ -124,6 +167,87 @@ class SessionTests(unittest.TestCase):
         lines = out.splitlines()
         self.assertEqual(lines[0], "11")
         self.assertEqual(lines[-1], "==> 20")
+
+    def test_trailing_comment_on_expression(self):
+        self.assertIn("==> 4", self.session.submit("2u64 + 2u64 // check"))
+
+    def test_comment_only_input_ignored(self):
+        self.assertEqual(self.session.submit("// hello"), "")
+
+    def test_attribute_with_trailing_comment(self):
+        self.assertEqual(self.session.submit("@derive(Show) // note"), "")
+        self.assertEqual(self.session.submit("struct P { x: u64 }"), "")
+        self.assertIn("==> P { x: 1 }", self.session.submit("P { x: 1u64 }"))
+
+    def test_namespace_item(self):
+        self.assertEqual(self.session.submit("namespace demo"), "")
+        self.assertIn("namespace demo", self.session.submit(":show"))
+
+    def test_type_and_const_items(self):
+        self.assertEqual(self.session.submit("pub type Percent = u64 where self <= 100"), "")
+        self.assertEqual(self.session.submit("priv const LIMIT: u64 = 10u64"), "")
+        self.assertIn("==> 10", self.session.submit("LIMIT"))
+
+    def test_doc_comment_attaches_to_item(self):
+        self.assertEqual(self.session.submit("/// double the number\nfn dbl2(n: u64) -> u64 { n * 2u64 }"), "")
+        self.assertIn("==> 8", self.session.submit("dbl2(4u64)"))
+
+    def test_multiline_block_string_value(self):
+        self.assertEqual(self.session.submit('let s: str = """\nline one\nline two\n"""'), "")
+        out = self.session.submit("s")
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "==> line one")
+        self.assertEqual(lines[1], "    line two")
+
+    def test_raw_string_with_braces(self):
+        self.assertEqual(self.session.submit('let r = r#"a " b {"#'), "")
+        self.assertIn('==> a " b {', self.session.submit("r"))
+
+    def test_multiline_expression_value_is_grouped(self):
+        out = self.session.submit('"a\\nb"')
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "==> a")
+        self.assertEqual(lines[1], "    b")
+
+    def test_interrupt_rolls_back_let(self):
+        def boom(probe=None):
+            raise KeyboardInterrupt
+
+        self.session.run = boom
+        with self.assertRaises(KeyboardInterrupt):
+            self.session.submit("let x: u64 = 1")
+        self.assertNotIn("let x", self.session.submit(":show"))
+
+    def test_interrupt_rolls_back_item(self):
+        def boom(probe=None):
+            raise KeyboardInterrupt
+
+        self.session.run = boom
+        with self.assertRaises(KeyboardInterrupt):
+            self.session.submit("fn f() -> u64 { 1u64 }")
+        self.assertNotIn("fn f", self.session.submit(":show"))
+
+    def test_missing_compiler_is_a_clean_diagnostic(self):
+        session = blood_repl.Session(blood="/nonexistent/blood")
+        self.addCleanup(session.close)
+        out = session.submit("1u64 + 1u64")
+        self.assertIn("cannot run", out)
+        self.assertNotIn("Traceback", out)
+
+
+@unittest.skipUnless(HAVE_BLOOD, "blood compiler is not on PATH")
+class CliTests(unittest.TestCase):
+    def test_bad_blood_path_exits_cleanly(self):
+        proc = subprocess.run(
+            [sys.executable, SCRIPT, "--blood", "/tmp", "--no-history"],
+            input="2u64 + 2u64\n:quit\n",
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("cannot find an executable", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
 
 
 if __name__ == "__main__":
