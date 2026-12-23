@@ -210,6 +210,66 @@ class SessionTests(unittest.TestCase):
         self.assertIn("==> ()", out)
         self.assertNotIn("..=", self.session.submit(":show"))
 
+    def test_if_assignment_persists(self):
+        self.session.submit("let c: u64 = 1u64")
+        self.assertEqual(self.session.submit("if true { c = 5u64 }"), "")
+        self.assertIn("==> 5", self.session.submit("c"))
+        self.assertIn("if true { c = 5u64 }", self.session.submit(":show"))
+
+    def test_for_loop_assignment_persists(self):
+        self.session.submit("let c: u64 = 1u64")
+        self.assertEqual(self.session.submit("for i in 0u64..3u64 { c = c + i }"), "")
+        self.assertIn("==> 4", self.session.submit("c"))
+
+    def test_while_loop_assignment_persists(self):
+        self.session.submit("let c: u64 = 1u64")
+        self.assertEqual(self.session.submit("while c < 3u64 { c = c + 1u64 }"), "")
+        self.assertIn("==> 3", self.session.submit("c"))
+
+    def test_failed_block_assignment_rolls_back(self):
+        self.session.submit("let c: u64 = 1u64")
+        self.session.submit("if true { c = 5u64 }")
+        out = self.session.submit('if true { c = "a" }')
+        self.assertIn("type_mismatch", out)
+        self.assertIn("==> 5", self.session.submit("c"))
+        self.assertNotIn('c = "a"', self.session.submit(":show"))
+
+    def test_value_if_prints_without_assignment(self):
+        self.session.submit("let x: u64 = 2u64")
+        out = self.session.submit("if x > 1u64 { 1u64 } else { 2u64 }")
+        self.assertIn("==> 1", out)
+        self.assertNotIn("if x >", self.session.submit(":show"))
+
+    def test_value_expression_prints_and_assignment_persists(self):
+        self.session.submit("let c: u64 = 1u64")
+        self.session.submit("let x: u64 = 2u64")
+        out = self.session.submit("if x > 1u64 {\n    c = 5u64\n    9u64\n} else {\n    2u64\n}")
+        self.assertIn("==> 9", out)
+        self.assertIn("==> 5", self.session.submit("c"))
+
+    def test_local_let_in_block_is_not_persisted(self):
+        out = self.session.submit("if true {\n    let tmp: u64 = 7u64\n    tmp\n} else {\n    8u64\n}")
+        self.assertIn("==> 7", out)
+        self.assertNotIn("let tmp", self.session.submit(":show"))
+
+    def test_local_let_and_outer_assignment_in_block(self):
+        self.session.submit("let c: u64 = 1u64")
+        self.assertEqual(self.session.submit("if true {\n    let tmp: u64 = 7u64\n    c = tmp\n}"), "")
+        self.assertIn("==> 7", self.session.submit("c"))
+
+    def test_struct_literal_stays_an_expression(self):
+        self.session.submit("@derive(Show)\nstruct P { x: u64 }")
+        out = self.session.submit("P { x: 1u64 }")
+        self.assertIn("==> P { x: 1 }", out)
+        self.assertNotIn("P { x: 1u64 }", self.session.submit(":show"))
+
+    def test_value_block_with_struct_literal_and_assignment(self):
+        self.session.submit("@derive(Show)\nstruct P { x: u64 }")
+        self.session.submit("let c: u64 = 1u64")
+        out = self.session.submit("if true {\n    let p: P = P { x: 3u64 }\n    c = p.x\n    p\n} else {\n    P { x: 4u64 }\n}")
+        self.assertIn("==> P { x: 3 }", out)
+        self.assertIn("==> 3", self.session.submit("c"))
+
     def test_interrupt_rolls_back_assignment(self):
         self.session.submit("let x: u64 = 1u64")
         self.session.submit("x = 2u64")

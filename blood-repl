@@ -212,6 +212,20 @@ def _is_let(text):
     return re.match(r"let\s", _strip_comments(text).lstrip()) is not None
 
 
+def _assignment_operator(src, i):
+    prev = src[i - 1] if i > 0 else ""
+    nxt = src[i + 1] if i + 1 < len(src) else ""
+    if nxt in ("=", ">") or prev in ("=", "!"):
+        return False
+    if prev == "." and i >= 2 and src[i - 2] == ".":
+        return False
+    if prev == "<" and not (i >= 2 and src[i - 2] == "<"):
+        return False
+    if prev == ">" and not (i >= 2 and src[i - 2] == ">"):
+        return False
+    return True
+
+
 def _is_assignment(text):
     src = text
     i = 0
@@ -238,23 +252,53 @@ def _is_assignment(text):
             depth += 1
         elif c in ")]}":
             depth -= 1
-        elif c == "=" and depth == 0:
-            prev = src[i - 1] if i > 0 else ""
-            nxt = src[i + 1] if i + 1 < n else ""
-            if nxt in ("=", ">") or prev in ("=", "!") or (prev == "." and i >= 2 and src[i - 2] == "."):
-                i += 1
-                continue
-            if prev == "<":
-                if i >= 2 and src[i - 2] == "<":
-                    return True
-                i += 1
-                continue
-            if prev == ">":
-                if i >= 2 and src[i - 2] == ">":
-                    return True
-                i += 1
-                continue
+        elif c == "=" and depth == 0 and _assignment_operator(src, i):
             return True
+        i += 1
+    return False
+
+
+def _has_assignment(text):
+    src = text
+    i = 0
+    n = len(src)
+    depth = 0
+    pending_lets = set()
+    while i < n:
+        c = src[i]
+        if c == '"' or (c == "r" and _raw_prefix_len(src, i) is not None):
+            end = _string_end(src, i)
+            if end is None:
+                return False
+            i = end
+            continue
+        if c == "'":
+            end = _char_end(src, i)
+            if end is not None:
+                i = end
+                continue
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            i = n if j == -1 else j
+            continue
+        if c.isalpha() or c == "_":
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            if src[i:j] == "let":
+                pending_lets.add(depth)
+            i = j
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            pending_lets = {d for d in pending_lets if d <= depth}
+        elif c == "=" and _assignment_operator(src, i):
+            if depth in pending_lets:
+                pending_lets.discard(depth)
+            else:
+                return True
         i += 1
     return False
 
@@ -435,6 +479,16 @@ class Session:
             self.lets.pop()
             return self._diag(out, err)
 
+        if _has_assignment(text):
+            ok, out, err = self.run(probe=text)
+            if not ok:
+                return self._diag(out, err)
+            self.lets.append(text)
+            _, records = self._split_stderr(err)
+            if records and records[-1][0] == "()":
+                return self._passthrough(out, err, drop_last=True)
+            return self._format_result(out, err)
+
         ok, out, err = self.run(probe=text)
         if not ok:
             return self._diag(out, err)
@@ -518,8 +572,10 @@ class Session:
                 lines.append("    " + cont)
         return "\n".join(lines)
 
-    def _passthrough(self, out, err):
+    def _passthrough(self, out, err, drop_last=False):
         noise, records = self._split_stderr(err)
+        if drop_last and records:
+            records = records[:-1]
         lines = []
         if out.strip():
             lines.append(out.rstrip())

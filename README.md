@@ -26,8 +26,10 @@ The REPL keeps a session file (`main.blood` in a temporary folder):
   `layer`, `service`, `@derive`) are placed above `pub fn main()`; a new
   definition with the same name replaces the earlier one, while `impl` blocks
   are appended;
-- `let` lines and assignments (`c = 2u64`, `c += 1`) are placed inside `main`
-  and persist for later inputs; a failed one is rolled back;
+- `let` lines, assignments (`c = 2u64`, `c += 1`), and blocks or loops that
+  assign (`if true { c = 5u64 }`, `for i in 0u64..3u64 { c += i }`) are placed
+  inside `main` and persist for later inputs; a failed one is rolled back;
+  expressions that return a value still print it and keep any assignment inside;
 - any other line is evaluated as an expression through `dbg(expr)`, which
   prints values whose type supports `Show` (numbers, `str`, `bool`, `Vec`,
   `Option`, and structs with `@derive(Show)`);
@@ -78,8 +80,8 @@ available).
   the REPL shows Blood's `untyped_literal` diagnostic instead of guessing.
 - An expression is printed with `dbg()`, so its type needs `Show`.
 - Expressions are re-evaluated from the current definitions on every input:
-  side effects inside earlier `let` and assignment lines run again, and earlier
-  assignments are replayed before the new expression.
+  side effects inside earlier `let`, assignment, and state-changing block lines
+  run again, and earlier assignments are replayed before the new expression.
 - `main` does not declare `needs` services; calls such as `std.sys.Fs` need a
   program with its own `needs` clause, not the REPL.
 - One-line items only per input unless brackets stay open.
