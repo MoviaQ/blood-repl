@@ -241,7 +241,7 @@ def _is_assignment(text):
         elif c == "=" and depth == 0:
             prev = src[i - 1] if i > 0 else ""
             nxt = src[i + 1] if i + 1 < n else ""
-            if nxt in ("=", ">") or prev == "=" or prev == "!":
+            if nxt in ("=", ">") or prev in ("=", "!") or (prev == "." and i >= 2 and src[i - 2] == "."):
                 i += 1
                 continue
             if prev == "<":

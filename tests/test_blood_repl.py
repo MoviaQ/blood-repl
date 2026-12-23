@@ -205,6 +205,11 @@ class SessionTests(unittest.TestCase):
         self.assertNotIn("c == 2u64", shown)
         self.assertNotIn("c != 1u64", shown)
 
+    def test_inclusive_range_stays_an_expression(self):
+        out = self.session.submit("for i in 0u64..=2u64 { dbg(i) }")
+        self.assertIn("==> ()", out)
+        self.assertNotIn("..=", self.session.submit(":show"))
+
     def test_interrupt_rolls_back_assignment(self):
         self.session.submit("let x: u64 = 1u64")
         self.session.submit("x = 2u64")
