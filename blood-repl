@@ -187,7 +187,10 @@ def _is_item(text):
     if word in ITEM_KEYWORDS:
         return True
     if word in CONTEXTUAL_KEYWORDS:
-        return re.match(r"\s+[A-Za-z_]", code[m.end():]) is not None
+        rest = code[m.end():]
+        if re.match(r"\s+[A-Za-z_]", rest):
+            return True
+        return word == "impl" and re.match(r"\s*<[A-Za-z_]", rest) is not None
     return False
 
 

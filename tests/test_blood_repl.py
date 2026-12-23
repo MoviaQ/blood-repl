@@ -84,6 +84,8 @@ class ClassifyTests(unittest.TestCase):
         self.assertTrue(blood_repl._is_item("linear enum E { A, B }"))
         self.assertTrue(blood_repl._is_item("trait Show2 {}"))
         self.assertTrue(blood_repl._is_item("impl Foo {}"))
+        self.assertTrue(blood_repl._is_item("impl<T> Tag for Wrap<T> {}"))
+        self.assertFalse(blood_repl._is_item("impl < 3"))
         self.assertTrue(blood_repl._is_item("extern service S"))
         self.assertFalse(blood_repl._is_item("sq(2u64)"))
         self.assertFalse(blood_repl._is_item("linear + 1u64"))
@@ -260,6 +262,16 @@ class SessionTests(unittest.TestCase):
     def test_variable_named_service(self):
         self.assertEqual(self.session.submit("let service: u64 = 5u64"), "")
         self.assertIn("==> 6", self.session.submit("service + 1u64"))
+
+    def test_generic_impl_item(self):
+        self.assertEqual(self.session.submit("pub struct Wrap<T> { x: T }"), "")
+        self.assertEqual(self.session.submit("pub trait Tag { fn tag(w: Self) -> u64 }"), "")
+        self.assertEqual(
+            self.session.submit("impl<T> Tag for Wrap<T> { fn tag(w: Wrap<T>) -> u64 { 7u64 } }"),
+            "",
+        )
+        self.assertEqual(self.session.submit("let w: Wrap<u64> = Wrap { x: 1u64 }"), "")
+        self.assertIn("==> 7", self.session.submit("w.tag()"))
 
     def test_timeout_returns_promptly(self):
         session = blood_repl.Session(timeout=1.5)
