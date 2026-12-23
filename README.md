@@ -23,8 +23,11 @@ between releases; this was built and tested against Blood 0.0.19.
 The REPL keeps a session file (`main.blood` in a temporary folder):
 
 - top-level items (`fn`, `struct`, `enum`, `trait`, `impl`, `type`, `const`,
-  `layer`, `service`, `@derive`) are placed above `pub fn main()`;
-- `let` lines are placed inside `main` and persist for later inputs;
+  `layer`, `service`, `@derive`) are placed above `pub fn main()`; a new
+  definition with the same name replaces the earlier one, while `impl` blocks
+  are appended;
+- `let` lines and assignments (`c = 2u64`, `c += 1`) are placed inside `main`
+  and persist for later inputs; a failed one is rolled back;
 - any other line is evaluated as an expression through `dbg(expr)`, which
   prints values whose type supports `Show` (numbers, `str`, `bool`, `Vec`,
   `Option`, and structs with `@derive(Show)`);
@@ -55,8 +58,9 @@ blood-repl [--blood PATH] [--timeout SECONDS] [--no-history]
 ```
 
 - Expressions: `2u64 + 2u64`, `"hi".len()`, `Point { x: 1u64, y: 2u64 }`
-- Values: `let x: u64 = 7`
-- Definitions: `fn sq(n: u64) -> u64 { n * n }`, `@derive(Show)` + `struct ...`
+- Values and updates: `let x: u64 = 7`, `x = 8u64`, `x += 1u64`
+- Definitions: `fn sq(n: u64) -> u64 { n * n }`, `@derive(Show)` + `struct ...`;
+  defining the same name again replaces the earlier definition
 - Multi-line input: a line with an open `{`, `(`, `[` continues on the next
   line until brackets balance; a bare `@derive(...)` waits for the next line
 - Commands:
@@ -74,8 +78,8 @@ available).
   the REPL shows Blood's `untyped_literal` diagnostic instead of guessing.
 - An expression is printed with `dbg()`, so its type needs `Show`.
 - Expressions are re-evaluated from the current definitions on every input:
-  side effects inside earlier `let` lines run again, and values are not kept
-  across inputs (only definitions are).
+  side effects inside earlier `let` and assignment lines run again, and earlier
+  assignments are replayed before the new expression.
 - `main` does not declare `needs` services; calls such as `std.sys.Fs` need a
   program with its own `needs` clause, not the REPL.
 - One-line items only per input unless brackets stay open.

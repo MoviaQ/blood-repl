@@ -35,6 +35,8 @@ ITEM_KEYWORDS = frozenset(("fn", "struct", "enum", "const", "test", "namespace")
 # (`linear struct`, `type Month = ...`) and not by an operator or `(`.
 CONTEXTUAL_KEYWORDS = frozenset(("linear", "trait", "impl", "type", "layer", "service", "extern"))
 
+NAME_ITEM_KEYWORDS = frozenset(("fn", "struct", "enum", "const", "type", "trait", "service", "layer"))
+
 HELP = """\
 Commands:
   :help     show this help
@@ -210,6 +212,108 @@ def _is_let(text):
     return re.match(r"let\s", _strip_comments(text).lstrip()) is not None
 
 
+def _is_assignment(text):
+    src = text
+    i = 0
+    n = len(src)
+    depth = 0
+    while i < n:
+        c = src[i]
+        if c == '"' or (c == "r" and _raw_prefix_len(src, i) is not None):
+            end = _string_end(src, i)
+            if end is None:
+                return False
+            i = end
+            continue
+        if c == "'":
+            end = _char_end(src, i)
+            if end is not None:
+                i = end
+                continue
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            i = n if j == -1 else j
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == "=" and depth == 0:
+            prev = src[i - 1] if i > 0 else ""
+            nxt = src[i + 1] if i + 1 < n else ""
+            if nxt in ("=", ">") or prev == "=" or prev == "!":
+                i += 1
+                continue
+            if prev == "<":
+                if i >= 2 and src[i - 2] == "<":
+                    return True
+                i += 1
+                continue
+            if prev == ">":
+                if i >= 2 and src[i - 2] == ">":
+                    return True
+                i += 1
+                continue
+            return True
+        i += 1
+    return False
+
+
+def _skip_attributes(code, i):
+    n = len(code)
+    while True:
+        while i < n and code[i].isspace():
+            i += 1
+        if i >= n or code[i] != "@":
+            return i
+        i += 1
+        while i < n and (code[i].isalnum() or code[i] == "_"):
+            i += 1
+        while i < n and code[i].isspace():
+            i += 1
+        if i < n and code[i] == "(":
+            depth = 0
+            while i < n:
+                c = code[i]
+                if c == '"':
+                    end = _string_end(code, i)
+                    if end is None:
+                        return n
+                    i = end
+                    continue
+                if c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+                i += 1
+
+
+def _item_declaration(text):
+    code = _strip_comments(text)
+    i = _skip_attributes(code, 0)
+    m = re.match(r"(?:pub|priv)\b\s*", code[i:])
+    if m is not None:
+        i += m.end()
+    m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", code[i:])
+    if m is None:
+        return None
+    word = m.group(1)
+    i += m.end()
+    if word in ("linear", "extern"):
+        m = re.match(r"\s+([A-Za-z_][A-Za-z0-9_]*)", code[i:])
+        if m is None:
+            return None
+        word = m.group(1)
+        i += m.end()
+    m = re.match(r"\s+([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)", code[i:])
+    if m is None:
+        return None
+    return word, m.group(1)
+
+
 def resolve_blood(value):
     """Absolute path to an executable blood compiler, or None."""
     value = os.path.expanduser(value)
@@ -303,18 +407,23 @@ class Session:
             return ""
 
         if _is_item(text):
-            self.items.append(text)
+            index = self._matching_item(text)
+            old = self.items[index] if index is not None else None
+            if index is None:
+                self.items.append(text)
+            else:
+                self.items[index] = text
             try:
                 ok, out, err = self.run()
             except BaseException:
-                self.items.pop()
+                self._restore_item(index, old)
                 raise
             if ok:
                 return ""
-            self.items.pop()
+            self._restore_item(index, old)
             return self._diag(out, err)
 
-        if _is_let(text):
+        if _is_let(text) or _is_assignment(text):
             self.lets.append(text)
             try:
                 ok, out, err = self.run()
@@ -330,6 +439,36 @@ class Session:
         if not ok:
             return self._diag(out, err)
         return self._format_result(out, err)
+
+    def _restore_item(self, index, old):
+        if index is None:
+            self.items.pop()
+        else:
+            self.items[index] = old
+
+    def _matching_item(self, text):
+        decl = _item_declaration(text)
+        if decl is None or decl[0] not in NAME_ITEM_KEYWORDS:
+            return None
+        namespace = ""
+        keys = []
+        for item in self.items:
+            item_decl = _item_declaration(item)
+            if item_decl is None:
+                keys.append(None)
+                continue
+            word, name = item_decl
+            if word == "namespace":
+                namespace = name
+                keys.append(None)
+            elif word in NAME_ITEM_KEYWORDS:
+                keys.append((namespace, name))
+            else:
+                keys.append(None)
+        try:
+            return keys.index((namespace, decl[1]))
+        except ValueError:
+            return None
 
     def command(self, text):
         cmd = text.split()[0].lower()
