@@ -29,23 +29,11 @@ PROMPT = "blood> "
 CONTINUATION = "  ...> "
 HISTORY_FILE = "~/.blood-repl-history"
 
-ITEM_KEYWORDS = frozenset(
-    (
-        "fn",
-        "linear",
-        "struct",
-        "enum",
-        "trait",
-        "impl",
-        "type",
-        "const",
-        "layer",
-        "service",
-        "test",
-        "namespace",
-        "extern",
-    )
-)
+ITEM_KEYWORDS = frozenset(("fn", "struct", "enum", "const", "test", "namespace"))
+
+# Valid variable/function names too: only an item when followed by a name
+# (`linear struct`, `type Month = ...`) and not by an operator or `(`.
+CONTEXTUAL_KEYWORDS = frozenset(("linear", "trait", "impl", "type", "layer", "service", "extern"))
 
 HELP = """\
 Commands:
@@ -193,7 +181,14 @@ def _is_item(text):
     if code.startswith("@"):
         return True
     m = re.match(r"(?:(?:pub|priv)\s+)?([A-Za-z_][A-Za-z0-9_]*)", code)
-    return m is not None and m.group(1) in ITEM_KEYWORDS
+    if m is None:
+        return False
+    word = m.group(1)
+    if word in ITEM_KEYWORDS:
+        return True
+    if word in CONTEXTUAL_KEYWORDS:
+        return re.match(r"\s+[A-Za-z_]", code[m.end():]) is not None
+    return False
 
 
 BARE_ATTRIBUTE = re.compile(r"^@[A-Za-z_][A-Za-z0-9_]*(\([^\n]*\))?$")

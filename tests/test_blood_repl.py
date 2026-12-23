@@ -82,7 +82,16 @@ class ClassifyTests(unittest.TestCase):
         self.assertTrue(blood_repl._is_item("linear struct Token { x: u64 }"))
         self.assertTrue(blood_repl._is_item("pub linear struct Token { x: u64 }"))
         self.assertTrue(blood_repl._is_item("linear enum E { A, B }"))
+        self.assertTrue(blood_repl._is_item("trait Show2 {}"))
+        self.assertTrue(blood_repl._is_item("impl Foo {}"))
+        self.assertTrue(blood_repl._is_item("extern service S"))
         self.assertFalse(blood_repl._is_item("sq(2u64)"))
+        self.assertFalse(blood_repl._is_item("linear + 1u64"))
+        self.assertFalse(blood_repl._is_item("linear(3u64)"))
+        self.assertFalse(blood_repl._is_item("service + 1u64"))
+        self.assertFalse(blood_repl._is_item("type"))
+        self.assertFalse(blood_repl._is_item("impl.method()"))
+        self.assertFalse(blood_repl._is_item("let linear: u64 = 1u64"))
         self.assertFalse(blood_repl._is_item("// just a comment"))
 
     def test_lets(self):
@@ -239,6 +248,18 @@ class SessionTests(unittest.TestCase):
     def test_linear_enum_item(self):
         self.assertEqual(self.session.submit("linear enum E { A, B }"), "")
         self.assertIn("linear enum E", self.session.submit(":show"))
+
+    def test_variable_named_linear(self):
+        self.assertEqual(self.session.submit("let linear: u64 = 5u64"), "")
+        self.assertIn("==> 6", self.session.submit("linear + 1u64"))
+
+    def test_function_named_linear(self):
+        self.assertEqual(self.session.submit("fn linear(x: u64) -> u64 { x + 1u64 }"), "")
+        self.assertIn("==> 4", self.session.submit("linear(3u64)"))
+
+    def test_variable_named_service(self):
+        self.assertEqual(self.session.submit("let service: u64 = 5u64"), "")
+        self.assertIn("==> 6", self.session.submit("service + 1u64"))
 
     def test_timeout_returns_promptly(self):
         session = blood_repl.Session(timeout=1.5)
