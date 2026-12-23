@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -55,6 +56,7 @@ class BalanceTests(unittest.TestCase):
     def test_bare_attribute_detected(self):
         self.assertTrue(blood_repl._is_bare_attribute("@derive(Show)"))
         self.assertTrue(blood_repl._is_bare_attribute("@derive(Show) // note"))
+        self.assertTrue(blood_repl._is_bare_attribute("@derive(Show)\n@repr(C)"))
         self.assertFalse(blood_repl._is_bare_attribute("@derive(Show) struct P { x: u64 }"))
         self.assertFalse(blood_repl._is_bare_attribute("@derive(Show)\nconst X: u64 = 1u64"))
         self.assertFalse(blood_repl._is_bare_attribute("let x: u64 = 1"))
@@ -77,6 +79,9 @@ class ClassifyTests(unittest.TestCase):
         self.assertTrue(blood_repl._is_item("pub impl Foo"))
         self.assertTrue(blood_repl._is_item("priv service S"))
         self.assertTrue(blood_repl._is_item("priv layer L: S {}"))
+        self.assertTrue(blood_repl._is_item("linear struct Token { x: u64 }"))
+        self.assertTrue(blood_repl._is_item("pub linear struct Token { x: u64 }"))
+        self.assertTrue(blood_repl._is_item("linear enum E { A, B }"))
         self.assertFalse(blood_repl._is_item("sq(2u64)"))
         self.assertFalse(blood_repl._is_item("// just a comment"))
 
@@ -227,6 +232,23 @@ class SessionTests(unittest.TestCase):
             self.session.submit("fn f() -> u64 { 1u64 }")
         self.assertNotIn("fn f", self.session.submit(":show"))
 
+    def test_linear_struct_item(self):
+        self.assertEqual(self.session.submit("linear struct Token { x: u64 }"), "")
+        self.assertIn("linear struct Token", self.session.submit(":show"))
+
+    def test_linear_enum_item(self):
+        self.assertEqual(self.session.submit("linear enum E { A, B }"), "")
+        self.assertIn("linear enum E", self.session.submit(":show"))
+
+    def test_timeout_returns_promptly(self):
+        session = blood_repl.Session(timeout=1.5)
+        self.addCleanup(session.close)
+        started = time.monotonic()
+        out = session.submit("for i in 0u64..10000000000u64 { }")
+        elapsed = time.monotonic() - started
+        self.assertIn("timed out", out)
+        self.assertLess(elapsed, 8.0)
+
     def test_missing_compiler_is_a_clean_diagnostic(self):
         session = blood_repl.Session(blood="/nonexistent/blood")
         self.addCleanup(session.close)
@@ -237,6 +259,17 @@ class SessionTests(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_BLOOD, "blood compiler is not on PATH")
 class CliTests(unittest.TestCase):
+    def test_stacked_attributes_then_struct(self):
+        proc = subprocess.run(
+            [sys.executable, SCRIPT, "--no-history"],
+            input="@derive(Show)\n@repr(C)\npub struct P { x: u64 }\nP { x: 1u64 }\n:quit\n",
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("==> P { x: 1 }", proc.stdout)
+
     def test_bad_blood_path_exits_cleanly(self):
         proc = subprocess.run(
             [sys.executable, SCRIPT, "--blood", "/tmp", "--no-history"],
