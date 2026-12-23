@@ -270,6 +270,26 @@ class SessionTests(unittest.TestCase):
         self.assertIn("==> P { x: 3 }", out)
         self.assertIn("==> 3", self.session.submit("c"))
 
+    def test_return_in_state_changing_block_is_rejected(self):
+        self.session.submit("let c: u64 = 1u64")
+        out = self.session.submit("if true { c = 5u64; return }")
+        self.assertIn("return", out)
+        self.assertIn("==> 1", self.session.submit("c"))
+        self.assertIn("==> 4", self.session.submit("2u64 + 2u64"))
+        self.assertNotIn("return", self.session.submit(":show"))
+
+    def test_string_unit_value_expression_prints_and_persists(self):
+        self.session.submit("let c: u64 = 1u64")
+        out = self.session.submit('if true { c = 5u64; "()" } else { "x" }')
+        self.assertIn("==> ()", out)
+        self.assertIn("==> 5", self.session.submit("c"))
+
+    def test_dbg_inside_unit_block_is_not_mislabeled(self):
+        self.session.submit("let c: u64 = 1u64")
+        out = self.session.submit("for i in 0u64..2u64 {\n    dbg(i)\n    c = c + i\n}")
+        self.assertEqual(out, "0\n1")
+        self.assertIn("==> 2", self.session.submit("c"))
+
     def test_interrupt_rolls_back_assignment(self):
         self.session.submit("let x: u64 = 1u64")
         self.session.submit("x = 2u64")

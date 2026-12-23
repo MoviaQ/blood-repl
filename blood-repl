@@ -303,6 +303,39 @@ def _has_assignment(text):
     return False
 
 
+def _has_keyword(text, keyword):
+    src = text
+    i = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c == '"' or (c == "r" and _raw_prefix_len(src, i) is not None):
+            end = _string_end(src, i)
+            if end is None:
+                return False
+            i = end
+            continue
+        if c == "'":
+            end = _char_end(src, i)
+            if end is not None:
+                i = end
+                continue
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            i = n if j == -1 else j
+            continue
+        if c.isalpha() or c == "_":
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            if src[i:j] == keyword:
+                return True
+            i = j
+            continue
+        i += 1
+    return False
+
+
 def _skip_attributes(code, i):
     n = len(code)
     while True:
@@ -404,19 +437,26 @@ class Session:
         if self._tmp and os.path.isdir(self._tmp):
             shutil.rmtree(self._tmp, ignore_errors=True)
 
-    def render(self, probe=None):
+    def render(self, probe=None, check_unit=False):
         parts = list(self.items)
         body = ["    " + stmt for stmt in self.lets]
         if probe is not None:
-            body.append("    dbg(" + probe)
-            body.append("    )")
+            if check_unit:
+                body.append("    let _blood_repl_value = " + probe)
+                body.append("    dbg(_blood_repl_is_unit(_blood_repl_value))")
+                body.append("    dbg(_blood_repl_value)")
+            else:
+                body.append("    dbg(" + probe)
+                body.append("    )")
         body.append("    let _repl_end: u64 = 0")
+        if check_unit:
+            parts.append("fn _blood_repl_is_unit<T: ?Discard>(value: T) -> bool {\n    std.mem.same_type<T, ()>()\n}")
         parts.append("pub fn main() {\n" + "\n".join(body) + "\n}")
         return "\n\n".join(parts) + "\n"
 
-    def run(self, probe=None):
+    def run(self, probe=None, check_unit=False):
         with open(self.path, "w", encoding="utf-8") as f:
-            f.write(self.render(probe))
+            f.write(self.render(probe, check_unit))
         try:
             proc = subprocess.Popen(
                 [self.blood, "run", self.path],
@@ -467,6 +507,9 @@ class Session:
             self._restore_item(index, old)
             return self._diag(out, err)
 
+        if _has_keyword(text, "return"):
+            return "blood-repl: `return` is only supported inside item definitions"
+
         if _is_let(text) or _is_assignment(text):
             self.lets.append(text)
             try:
@@ -480,14 +523,11 @@ class Session:
             return self._diag(out, err)
 
         if _has_assignment(text):
-            ok, out, err = self.run(probe=text)
+            ok, out, err = self.run(probe=text, check_unit=True)
             if not ok:
                 return self._diag(out, err)
             self.lets.append(text)
-            _, records = self._split_stderr(err)
-            if records and records[-1][0] == "()":
-                return self._passthrough(out, err, drop_last=True)
-            return self._format_result(out, err)
+            return self._format_stateful_result(out, err)
 
         ok, out, err = self.run(probe=text)
         if not ok:
@@ -572,10 +612,27 @@ class Session:
                 lines.append("    " + cont)
         return "\n".join(lines)
 
-    def _passthrough(self, out, err, drop_last=False):
+    def _format_stateful_result(self, out, err):
         noise, records = self._split_stderr(err)
-        if drop_last and records:
-            records = records[:-1]
+        if len(records) < 2:
+            return self._format_result(out, err)
+        unit = records[-2][0].strip() == "true"
+        value = records[-1]
+        records = records[:-2]
+        lines = []
+        if out.strip():
+            lines.append(out.rstrip())
+        lines.extend(noise)
+        for rec in records:
+            lines.extend(rec)
+        if not unit:
+            lines.append("==> " + value[0])
+            for cont in value[1:]:
+                lines.append("    " + cont)
+        return "\n".join(lines)
+
+    def _passthrough(self, out, err):
+        noise, records = self._split_stderr(err)
         lines = []
         if out.strip():
             lines.append(out.rstrip())

@@ -79,6 +79,7 @@ available).
 - Blood's integer literals need a type: write `2u64 + 2u64`, not `2 + 2`;
   the REPL shows Blood's `untyped_literal` diagnostic instead of guessing.
 - An expression is printed with `dbg()`, so its type needs `Show`.
+- `return` is not supported in REPL inputs (only inside item definitions).
 - Expressions are re-evaluated from the current definitions on every input:
   side effects inside earlier `let`, assignment, and state-changing block lines
   run again, and earlier assignments are replayed before the new expression.
